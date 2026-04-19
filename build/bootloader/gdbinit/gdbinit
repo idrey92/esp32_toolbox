@@ -1,0 +1,2 @@
+source F:/esp32_toolbox/build/bootloader/gdbinit/symbols
+source F:/esp32_toolbox/build/bootloader/gdbinit/connect

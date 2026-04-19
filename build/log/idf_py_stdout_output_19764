@@ -1,0 +1,4 @@
+Command: cmake -G Ninja -DPYTHON_DEPS_CHECKED=1 -DPYTHON=C:\Espressif\python_env\idf5.5_py3.11_env\Scripts\python.exe -DESP_PLATFORM=1 -DSDKCONFIG='f:\esp32_toolbox\sdkconfig' -DCCACHE_ENABLE=1 F:\esp32_toolbox
+-- git rev-parse returned 'fatal: detected dubious ownership in repository at 'C:/Espressif/frameworks/esp-idf-v5.5.1'
+'C:/Espressif/frameworks/esp-idf-v5.5.1' is owned by:
+	BUILTIN/└фьшэшёЄЁрЄюЁ√ (S-1-5-32-544)

@@ -1,0 +1,29 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+
+typedef struct {
+    int baud;
+    bool swap_rx_tx;
+} toolbox_uart_cfg_t;
+
+typedef struct {
+    int rotation_idx;
+    uint8_t bg_color_idx;
+    uint8_t text_color_idx;
+} toolbox_display_cfg_t;
+
+esp_err_t toolbox_cfg_init_storage(void);
+void toolbox_cfg_load(toolbox_uart_cfg_t *cfg, int default_baud);
+esp_err_t toolbox_cfg_save(const toolbox_uart_cfg_t *cfg);
+void toolbox_cfg_load_display(toolbox_display_cfg_t *cfg, int default_rotation, uint8_t default_bg, uint8_t default_text);
+esp_err_t toolbox_cfg_save_display(const toolbox_display_cfg_t *cfg);
+
+bool toolbox_cfg_baud_is_supported(int baud);
+int toolbox_cfg_step_baud(int current_baud, int step);
+
+int toolbox_cfg_map_tx_pin(const toolbox_uart_cfg_t *cfg, int pin_rx, int pin_tx);
+int toolbox_cfg_map_rx_pin(const toolbox_uart_cfg_t *cfg, int pin_rx, int pin_tx);
