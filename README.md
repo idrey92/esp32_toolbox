@@ -23,13 +23,14 @@ Project for ESP32-2432S028R:
   - UART stream terminal area
 - `UART Settings`
   - top bar buttons: `Home` + `Back`
-  - `BAUD -/+`, `SWAP RX/TX`, `SAVE` to NVS
+  - `BAUD -/+`, `UART font -/+`, `SAVE` to NVS
 - `Global Settings`
   - tile: `Display`
 - `Display Settings`
-  - `Orientation` toggle (saved, applies after reboot)
+  - `Orientation` toggle (saved, display+touch apply after reboot)
   - `Background` color (`-`/`+`)
   - `Text` color (`-`/`+`)
+  - `UI font` (`-`/`+`)
   - `SAVE` to NVS
 
 ## Default pins (`main/main.c`)
@@ -49,15 +50,16 @@ Touch (XPT2046):
 - IRQ: `GPIO36`
 
 UART:
-- RX: `GPIO3` (`RXD0`)
-- TX: `GPIO1` (`TXD0`)
+- RX: `GPIO22`
+- TX: disabled (`RX-only mode`)
 - default baud: `115200` (change in UI)
-- ESP-IDF console is disabled in `sdkconfig` to keep UART0 data clean
+- `UART0` (`GPIO1/3`) can stay dedicated to USB/CH340 console
 
 ## Runtime UART settings
 In `UART Settings` screen:
 - tap `-` / `+` to change baud rate
-- tap `TOGGLE` to swap RX/TX mapping
+- tap `-` / `+` to change UART monitor font size
+- `RX-only mode` is always enabled (no TX/swap controls)
 - tap `SAVE` to store settings in NVS
 
 Saved values are loaded automatically on boot.
@@ -65,7 +67,9 @@ Saved values are loaded automatically on boot.
 ## Orientation and color
 Recommended for this board:
 - `rotation_idx = 6` (stored in NVS via `Display Settings`)
+- available rotation cycle: `6 -> 5 -> 0 -> 2`
 - `LCD_COLOR_BGR = 0`
+- orientation and touch mapping are both applied after reboot
 
 ## Touch calibration
 If taps do not match buttons, tune:
@@ -86,7 +90,6 @@ Working values for your board:
 - external device `TX` -> ESP32 `RX` (`UART_PIN_RX`)
 - external device `GND` -> ESP32 `GND`
 - logic levels must be `3.3V TTL`
-- if `SWAP RX/TX` is ON, RX/TX roles are swapped in software
 
 ## Build and flash
 ```bash
@@ -95,15 +98,11 @@ idf.py build
 idf.py -p COMx flash monitor
 ```
 
-## Debug flag
-Compile-time debug flag is available:
-- `menuconfig -> Toolbox Options -> Enable toolbox debug logs` (`CONFIG_TOOLBOX_DEBUG`)
-
 Note:
-- project currently disables ESP-IDF console on UART0 to keep UART monitor data clean
+- project uses `UART2` in RX-only mode (`GPIO22`)
 - if you need serial debug logs, temporarily re-enable console output in `menuconfig`
 
-## Quick loopback test
-- short `UART_PIN_TX` and `UART_PIN_RX`
-- send bytes from terminal
+## Quick input test
+- connect external `TX` to `UART_PIN_RX` (`GPIO22`)
+- send bytes from terminal/generator
 - bytes should appear in `UART Monitor`

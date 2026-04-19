@@ -11,9 +11,11 @@ esp_err_t toolbox_uart_init(uart_port_t port, const toolbox_uart_cfg_t *cfg, int
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
     };
 
-    err = uart_driver_install(port, 2048, 0, 0, NULL, 0);
-    if (err != ESP_OK) {
-        return err;
+    if (!uart_is_driver_installed(port)) {
+        err = uart_driver_install(port, 2048, 0, 0, NULL, 0);
+        if (err != ESP_OK) {
+            return err;
+        }
     }
     err = uart_param_config(port, &uart_cfg);
     if (err != ESP_OK) {

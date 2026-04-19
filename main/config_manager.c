@@ -8,9 +8,11 @@
 #define NVS_NAMESPACE           "toolbox"
 #define NVS_KEY_BAUD            "uart_baud"
 #define NVS_KEY_SWAP            "uart_swap"
+#define NVS_KEY_UART_FONT       "uart_font"
 #define NVS_KEY_ROT             "disp_rot"
 #define NVS_KEY_BG              "disp_bg"
 #define NVS_KEY_TEXT            "disp_txt"
+#define NVS_KEY_UI_FONT         "disp_font"
 
 static const int s_baud_options[] = {
     1200, 2400, 4800, 9600, 19200, 38400, 57600,
@@ -68,7 +70,7 @@ int toolbox_cfg_map_rx_pin(const toolbox_uart_cfg_t *cfg, int pin_rx, int pin_tx
 
 static bool display_rotation_supported(int rotation)
 {
-    return rotation == 5 || rotation == 6;
+    return rotation == 0 || rotation == 2 || rotation == 5 || rotation == 6;
 }
 
 esp_err_t toolbox_cfg_init_storage(void)
@@ -86,6 +88,7 @@ void toolbox_cfg_load(toolbox_uart_cfg_t *cfg, int default_baud)
     nvs_handle_t h = 0;
     int32_t baud = default_baud;
     uint8_t swap = 0;
+    uint8_t uart_font = cfg->uart_font_idx;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
     if (err != ESP_OK) {
         return;
@@ -99,6 +102,11 @@ void toolbox_cfg_load(toolbox_uart_cfg_t *cfg, int default_baud)
     err = nvs_get_u8(h, NVS_KEY_SWAP, &swap);
     if (err == ESP_OK) {
         cfg->swap_rx_tx = (swap != 0);
+    }
+
+    err = nvs_get_u8(h, NVS_KEY_UART_FONT, &uart_font);
+    if (err == ESP_OK) {
+        cfg->uart_font_idx = uart_font;
     }
 
     nvs_close(h);
@@ -117,6 +125,9 @@ esp_err_t toolbox_cfg_save(const toolbox_uart_cfg_t *cfg)
         err = nvs_set_u8(h, NVS_KEY_SWAP, cfg->swap_rx_tx ? 1 : 0);
     }
     if (err == ESP_OK) {
+        err = nvs_set_u8(h, NVS_KEY_UART_FONT, cfg->uart_font_idx);
+    }
+    if (err == ESP_OK) {
         err = nvs_commit(h);
     }
 
@@ -124,12 +135,19 @@ esp_err_t toolbox_cfg_save(const toolbox_uart_cfg_t *cfg)
     return err;
 }
 
-void toolbox_cfg_load_display(toolbox_display_cfg_t *cfg, int default_rotation, uint8_t default_bg, uint8_t default_text)
+void toolbox_cfg_load_display(
+    toolbox_display_cfg_t *cfg,
+    int default_rotation,
+    uint8_t default_bg,
+    uint8_t default_text,
+    uint8_t default_ui_font
+)
 {
     nvs_handle_t h = 0;
     int32_t rot = default_rotation;
     uint8_t bg = default_bg;
     uint8_t txt = default_text;
+    uint8_t ui_font = default_ui_font;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
     if (err != ESP_OK) {
         return;
@@ -150,6 +168,11 @@ void toolbox_cfg_load_display(toolbox_display_cfg_t *cfg, int default_rotation, 
         cfg->text_color_idx = txt;
     }
 
+    err = nvs_get_u8(h, NVS_KEY_UI_FONT, &ui_font);
+    if (err == ESP_OK) {
+        cfg->ui_font_idx = ui_font;
+    }
+
     nvs_close(h);
 }
 
@@ -167,6 +190,9 @@ esp_err_t toolbox_cfg_save_display(const toolbox_display_cfg_t *cfg)
     }
     if (err == ESP_OK) {
         err = nvs_set_u8(h, NVS_KEY_TEXT, cfg->text_color_idx);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u8(h, NVS_KEY_UI_FONT, cfg->ui_font_idx);
     }
     if (err == ESP_OK) {
         err = nvs_commit(h);
