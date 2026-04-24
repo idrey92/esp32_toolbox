@@ -25,13 +25,17 @@ Project for ESP32-2432S028R:
   - top bar buttons: `Home` + `Back`
   - `BAUD -/+`, `UART font -/+`, `SAVE` to NVS
 - `Global Settings`
-  - tile: `Display`
+  - tiles: `Display`, `WiFi`
 - `Display Settings`
   - `Orientation` toggle (saved, display+touch apply after reboot)
   - `Background` color (`-`/`+`)
   - `Text` color (`-`/`+`)
   - `UI font` (`-`/`+`)
   - `SAVE` to NVS
+- `WiFi Settings`
+  - mode select: `OFF` / `AP` / `STA`
+  - `APPLY` mode immediately
+  - `SAVE` mode + STA credentials to NVS
 
 ## Default pins (`main/main.c`)
 LCD:
@@ -50,10 +54,16 @@ Touch (XPT2046):
 - IRQ: `GPIO36`
 
 UART:
-- RX: `GPIO22`
-- TX: disabled (`RX-only mode`)
+- RX: `GPIO16`
+- TX: `GPIO17` (reserved, monitor runs in RX-only mode)
 - default baud: `115200` (change in UI)
 - `UART0` (`GPIO1/3`) can stay dedicated to USB/CH340 console
+
+SD card (SDSPI):
+- CS: `GPIO5`
+- MOSI: `GPIO23`
+- CLK: `GPIO18`
+- MISO: `GPIO19`
 
 ## Runtime UART settings
 In `UART Settings` screen:
@@ -61,8 +71,17 @@ In `UART Settings` screen:
 - tap `-` / `+` to change UART monitor font size
 - `RX-only mode` is always enabled (no TX/swap controls)
 - tap `SAVE` to store settings in NVS
+- tap `LOG START/STOP` to write incoming UART stream to SD card (`/sdcard/uart_XXX.log`)
 
 Saved values are loaded automatically on boot.
+
+## WiFi settings
+In `Global Settings -> WiFi`:
+- `OFF`: disable WiFi (`WIFI_MODE_NULL`)
+- `AP`: starts AP `ESP32-TOOLBOX` with password `12345678`
+- `STA`: starts client mode using stored STA credentials from NVS
+
+Saved WiFi mode and STA credentials are loaded and applied on boot.
 
 ## Orientation and color
 Recommended for this board:
@@ -99,10 +118,10 @@ idf.py -p COMx flash monitor
 ```
 
 Note:
-- project uses `UART2` in RX-only mode (`GPIO22`)
+- project uses `UART2` in RX-only mode (`GPIO16`)
 - if you need serial debug logs, temporarily re-enable console output in `menuconfig`
 
 ## Quick input test
-- connect external `TX` to `UART_PIN_RX` (`GPIO22`)
+- connect external `TX` to `UART_PIN_RX` (`GPIO16`)
 - send bytes from terminal/generator
 - bytes should appear in `UART Monitor`

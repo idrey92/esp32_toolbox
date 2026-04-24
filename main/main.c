@@ -1,14 +1,25 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
 
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "esp_err.h"
+#include "esp_event.h"
 #include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_vfs_fat.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lvgl.h"
+#include "sdmmc_cmd.h"
+#include "driver/sdspi_host.h"
+#include "rom/ets_sys.h"
 
 #include "config_manager.h"
 #include "uart_manager.h"
@@ -27,12 +38,19 @@
 #define LCD_PIN_BCKL            21
 
 #define TOUCH_ENABLED           1
-#define TOUCH_HOST              SPI3_HOST
 #define TOUCH_PIN_MOSI          32
 #define TOUCH_PIN_MISO          39
 #define TOUCH_PIN_CLK           25
 #define TOUCH_PIN_CS            33
 #define TOUCH_PIN_IRQ           36
+
+#define SD_HOST                 SPI3_HOST
+#define SD_PIN_MOSI             23
+#define SD_PIN_MISO             19
+#define SD_PIN_CLK              18
+#define SD_PIN_CS               5
+#define SD_PIN_CD               34
+#define SD_MOUNT_POINT          "/sdcard"
 
 /* Touch calibration for ESP32-2432S028R */
 #define TOUCH_RAW_X_MIN         260
@@ -55,8 +73,8 @@
 
 #define UART_DEFAULT_BAUD       115200
 #define UART_PORT               UART_NUM_2
-#define UART_PIN_RX             22  /* Custom RX for toolbox UART */
-#define UART_PIN_TX             27  /* Custom TX for toolbox UART */
+#define UART_PIN_RX             16
+#define UART_PIN_TX             17
 #define UART_RX_ONLY            1
 
 #define LVGL_DRAW_BUF_LINES     40
@@ -69,18 +87,60 @@
 #define FONT_SIZE_COUNT         4
 #define UART_DEFAULT_FONT_IDX   1
 #define DISP_DEFAULT_FONT_IDX   1
+#define TB_WIFI_MODE_OFF        0
+#define TB_WIFI_MODE_AP         1
+#define TB_WIFI_MODE_STA        2
+#define WIFI_AP_SSID            "ESP32-TOOLBOX"
+#define WIFI_AP_PASS            "12345678"
 
 static const char *TAG = "toolbox_lvgl";
 
 #define TB_DBGI(...) do { } while (0)
 
+/* Workaround for some TF cards on SDSPI: CMD59 (CRC_ON_OFF) may return
+ * "not supported" even though card works normally afterwards. */
+esp_err_t __real_sdmmc_init_spi_crc(sdmmc_card_t *card);
+esp_err_t __wrap_sdmmc_init_spi_crc(sdmmc_card_t *card)
+{
+    esp_err_t err = __real_sdmmc_init_spi_crc(card);
+    if (err == ESP_ERR_NOT_SUPPORTED) {
+        ESP_LOGW(TAG, "SDSPI CRC_ON_OFF not supported; continue without CMD59");
+        return ESP_OK;
+    }
+    return err;
+}
+
 static spi_device_handle_t s_lcd_spi;
-static spi_device_handle_t s_touch_spi;
 static bool s_touch_ok;
+static bool s_sd_mounted;
+static bool s_uart_log_enabled;
+static bool s_uart_log_busy;
+static sdmmc_card_t *s_sd_card;
+static FILE *s_uart_log_fp;
+static uint32_t s_uart_log_flush_counter;
+static QueueHandle_t s_uart_log_cmd_queue;
+static QueueHandle_t s_uart_log_result_queue;
+static SemaphoreHandle_t s_uart_log_mutex;
+static uint32_t s_uart_log_op_started_ms;
+static uint32_t s_sd_retry_after_ms;
+typedef enum {
+    UART_LOG_CMD_NONE = 0,
+    UART_LOG_CMD_START,
+    UART_LOG_CMD_STOP,
+} uart_log_cmd_t;
+typedef enum {
+    UART_LOG_RES_NONE = 0,
+    UART_LOG_RES_STARTED,
+    UART_LOG_RES_STOPPED,
+    UART_LOG_RES_START_TIMEOUT,
+    UART_LOG_RES_START_FAILED,
+    UART_LOG_RES_STOP_FAILED,
+} uart_log_result_t;
 
 static int s_lcd_w;
 static int s_lcd_h;
 static int s_active_rotation_idx;
+static bool s_wifi_inited;
 
 static toolbox_uart_cfg_t s_cfg = {
     .baud = UART_DEFAULT_BAUD,
@@ -93,10 +153,18 @@ static toolbox_display_cfg_t s_disp_cfg = {
     .text_color_idx = 0,
     .ui_font_idx = DISP_DEFAULT_FONT_IDX,
 };
+static toolbox_wifi_cfg_t s_wifi_cfg = {
+    .mode = TB_WIFI_MODE_OFF,
+    .sta_ssid = "",
+    .sta_pass = "",
+};
 static bool s_cfg_dirty;
 static const char *s_cfg_status = "Loaded";
 static bool s_disp_dirty;
 static const char *s_disp_status = "Loaded";
+static bool s_wifi_dirty;
+static const char *s_wifi_cfg_status = "Loaded";
+static const char *s_wifi_runtime_status = "OFF";
 
 static lv_color_t s_lvgl_draw_buf[LCD_SIZE_LONG * LVGL_DRAW_BUF_LINES];
 
@@ -105,6 +173,7 @@ static lv_obj_t *s_screen_uart;
 static lv_obj_t *s_screen_settings;
 static lv_obj_t *s_screen_global_settings;
 static lv_obj_t *s_screen_display_settings;
+static lv_obj_t *s_screen_wifi_settings;
 
 static lv_obj_t *s_uart_info_label;
 static lv_obj_t *s_uart_textarea;
@@ -114,11 +183,15 @@ static lv_obj_t *s_settings_uart_label;
 static lv_obj_t *s_settings_baud_label;
 static lv_obj_t *s_settings_font_label;
 static lv_obj_t *s_settings_status_label;
+static lv_obj_t *s_settings_log_label;
 static lv_obj_t *s_disp_rot_label;
 static lv_obj_t *s_disp_bg_label;
 static lv_obj_t *s_disp_txt_label;
 static lv_obj_t *s_disp_font_label;
 static lv_obj_t *s_disp_status_label;
+static lv_obj_t *s_wifi_mode_label;
+static lv_obj_t *s_wifi_sta_ssid_label;
+static lv_obj_t *s_wifi_status_label;
 static uint32_t s_touch_ignore_until_ms;
 static bool s_touch_wait_release;
 static uint16_t s_spi_line_buf[LCD_SIZE_LONG];
@@ -202,6 +275,357 @@ static const char *ui_font_name(uint8_t idx)
 {
     static const char *names[FONT_SIZE_COUNT] = {"12", "14", "16", "18"};
     return names[idx % FONT_SIZE_COUNT];
+}
+
+static int uart_tx_pin(void);
+static int uart_rx_pin(void);
+static void ui_update_info_labels(void);
+static bool sdcard_is_present(void);
+static esp_err_t wifi_apply_mode(void);
+
+static const char *wifi_mode_name(uint8_t mode)
+{
+    switch (mode) {
+        case TB_WIFI_MODE_AP: return "AP";
+        case TB_WIFI_MODE_STA: return "STA";
+        default: return "OFF";
+    }
+}
+
+static esp_err_t wifi_ensure_init(void)
+{
+    esp_err_t err;
+    if (s_wifi_inited) {
+        return ESP_OK;
+    }
+
+    err = esp_netif_init();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        return err;
+    }
+    err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        return err;
+    }
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    err = esp_wifi_init(&cfg);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        return err;
+    }
+
+    esp_netif_create_default_wifi_ap();
+    esp_netif_create_default_wifi_sta();
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+    s_wifi_inited = true;
+    return ESP_OK;
+}
+
+static esp_err_t wifi_apply_mode(void)
+{
+    esp_err_t err;
+    wifi_config_t wifi_cfg;
+
+    if (s_wifi_cfg.mode == TB_WIFI_MODE_OFF && !s_wifi_inited) {
+        s_wifi_runtime_status = "WiFi OFF";
+        return ESP_OK;
+    }
+
+    err = wifi_ensure_init();
+    if (err != ESP_OK) {
+        s_wifi_runtime_status = "Init failed";
+        return err;
+    }
+
+    if (s_wifi_cfg.mode == TB_WIFI_MODE_OFF) {
+        esp_wifi_stop();
+        err = esp_wifi_set_mode(WIFI_MODE_NULL);
+        if (err != ESP_OK) {
+            s_wifi_runtime_status = "Mode NULL failed";
+            return err;
+        }
+        s_wifi_runtime_status = "WiFi OFF";
+        return ESP_OK;
+    }
+
+    memset(&wifi_cfg, 0, sizeof(wifi_cfg));
+    esp_wifi_stop();
+
+    if (s_wifi_cfg.mode == TB_WIFI_MODE_AP) {
+        wifi_cfg.ap.channel = 1;
+        wifi_cfg.ap.max_connection = 4;
+        wifi_cfg.ap.authmode = WIFI_AUTH_WPA_WPA2_PSK;
+        strncpy((char *)wifi_cfg.ap.ssid, WIFI_AP_SSID, sizeof(wifi_cfg.ap.ssid) - 1);
+        strncpy((char *)wifi_cfg.ap.password, WIFI_AP_PASS, sizeof(wifi_cfg.ap.password) - 1);
+        wifi_cfg.ap.ssid_len = (uint8_t)strlen((char *)wifi_cfg.ap.ssid);
+        if (strlen(WIFI_AP_PASS) < 8) {
+            wifi_cfg.ap.authmode = WIFI_AUTH_OPEN;
+        }
+
+        err = esp_wifi_set_mode(WIFI_MODE_AP);
+        if (err != ESP_OK) {
+            s_wifi_runtime_status = "AP mode failed";
+            return err;
+        }
+        err = esp_wifi_set_config(WIFI_IF_AP, &wifi_cfg);
+        if (err != ESP_OK) {
+            s_wifi_runtime_status = "AP cfg failed";
+            return err;
+        }
+        err = esp_wifi_start();
+        if (err != ESP_OK) {
+            s_wifi_runtime_status = "AP start failed";
+            return err;
+        }
+        s_wifi_runtime_status = "AP started";
+        return ESP_OK;
+    }
+
+    if (s_wifi_cfg.sta_ssid[0] == '\0') {
+        s_wifi_runtime_status = "STA SSID empty";
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    strncpy((char *)wifi_cfg.sta.ssid, s_wifi_cfg.sta_ssid, sizeof(wifi_cfg.sta.ssid) - 1);
+    strncpy((char *)wifi_cfg.sta.password, s_wifi_cfg.sta_pass, sizeof(wifi_cfg.sta.password) - 1);
+    wifi_cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    wifi_cfg.sta.failure_retry_cnt = 3;
+
+    err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err != ESP_OK) {
+        s_wifi_runtime_status = "STA mode failed";
+        return err;
+    }
+    err = esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg);
+    if (err != ESP_OK) {
+        s_wifi_runtime_status = "STA cfg failed";
+        return err;
+    }
+    err = esp_wifi_start();
+    if (err != ESP_OK) {
+        s_wifi_runtime_status = "STA start failed";
+        return err;
+    }
+    err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        s_wifi_runtime_status = "STA connect failed";
+        return err;
+    }
+    s_wifi_runtime_status = "STA connecting";
+    return ESP_OK;
+}
+
+static bool sdcard_is_present(void)
+{
+    /* CYD socket routes CD to GPIO34 (active low on card insert). */
+    int low_cnt = 0;
+    for (int i = 0; i < 5; ++i) {
+        if (gpio_get_level(SD_PIN_CD) == 0) {
+            low_cnt++;
+        }
+        ets_delay_us(50);
+    }
+    return low_cnt >= 3;
+}
+
+static esp_err_t sdcard_mount(void)
+{
+    esp_err_t err;
+    sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+    spi_bus_config_t bus_cfg = {
+        .mosi_io_num = SD_PIN_MOSI,
+        .miso_io_num = SD_PIN_MISO,
+        .sclk_io_num = SD_PIN_CLK,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        .max_transfer_sz = 4096,
+    };
+    sdspi_device_config_t slot_cfg = SDSPI_DEVICE_CONFIG_DEFAULT();
+    esp_vfs_fat_sdmmc_mount_config_t mount_cfg = {
+        .format_if_mount_failed = false,
+        .max_files = 5,
+        .allocation_unit_size = 16 * 1024,
+    };
+
+    if (s_sd_mounted) {
+        ESP_LOGI(TAG, "SD already mounted");
+        return ESP_OK;
+    }
+    if (ui_now_ms() < s_sd_retry_after_ms) {
+        ESP_LOGW(TAG, "SD mount: retry cooldown");
+        return ESP_ERR_TIMEOUT;
+    }
+    if (!sdcard_is_present()) {
+        ESP_LOGW(TAG, "SD card detect: not present");
+        s_sd_retry_after_ms = ui_now_ms() + 1000U;
+        return ESP_ERR_TIMEOUT;
+    }
+
+    host.slot = SD_HOST;
+    host.max_freq_khz = SDMMC_FREQ_PROBING;
+    host.command_timeout_ms = 120;
+    ESP_LOGI(TAG, "SD mount: spi_bus_initialize host=%d", SD_HOST);
+    err = spi_bus_initialize(SD_HOST, &bus_cfg, SPI_DMA_CH_AUTO);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "SD spi_bus_initialize failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    slot_cfg.gpio_cs = SD_PIN_CS;
+    slot_cfg.host_id = SD_HOST;
+
+    ESP_LOGI(TAG, "SD mount: esp_vfs_fat_sdspi_mount at %s", SD_MOUNT_POINT);
+    err = esp_vfs_fat_sdspi_mount(SD_MOUNT_POINT, &host, &slot_cfg, &mount_cfg, &s_sd_card);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "SD mount failed: %s", esp_err_to_name(err));
+        spi_bus_free(SD_HOST);
+        s_sd_retry_after_ms = ui_now_ms() + 1000U;
+        return err;
+    }
+
+    s_sd_mounted = true;
+    s_sd_retry_after_ms = 0;
+    ESP_LOGI(TAG, "SD mounted successfully");
+    return ESP_OK;
+}
+
+static void sdcard_unmount(void)
+{
+    if (!s_sd_mounted) {
+        return;
+    }
+    if (s_uart_log_fp != NULL) {
+        fclose(s_uart_log_fp);
+        s_uart_log_fp = NULL;
+    }
+    s_uart_log_enabled = false;
+    esp_vfs_fat_sdcard_unmount(SD_MOUNT_POINT, s_sd_card);
+    s_sd_card = NULL;
+    spi_bus_free(SD_HOST);
+    s_sd_mounted = false;
+}
+
+static esp_err_t uart_log_start(void)
+{
+    char path[64];
+    struct stat st;
+
+    if (s_uart_log_enabled && s_uart_log_fp != NULL) {
+        return ESP_OK;
+    }
+
+    esp_err_t mount_err = sdcard_mount();
+    if (mount_err != ESP_OK) {
+        ESP_LOGW(TAG, "UART log start: SD mount failed");
+        return mount_err;
+    }
+
+    ESP_LOGI(TAG, "UART log start: searching log file");
+    for (int i = 0; i < 1000; ++i) {
+        snprintf(path, sizeof(path), SD_MOUNT_POINT "/uart_%03d.log", i);
+        if (stat(path, &st) != 0) {
+            s_uart_log_fp = fopen(path, "w");
+            if (s_uart_log_fp != NULL) {
+                ESP_LOGI(TAG, "UART log file created: %s", path);
+            }
+            break;
+        }
+    }
+    if (s_uart_log_fp == NULL) {
+        ESP_LOGW(TAG, "UART log start: fopen failed");
+        return ESP_FAIL;
+    }
+    fprintf(s_uart_log_fp, "# UART log start baud=%d rx=%d tx=%d\n", s_cfg.baud, uart_rx_pin(), uart_tx_pin());
+    fflush(s_uart_log_fp);
+    s_uart_log_flush_counter = 0;
+    s_uart_log_enabled = true;
+    return ESP_OK;
+}
+
+static void uart_log_stop(void)
+{
+    if (s_uart_log_fp != NULL) {
+        fprintf(s_uart_log_fp, "\n# UART log stop\n");
+        fflush(s_uart_log_fp);
+        fclose(s_uart_log_fp);
+        s_uart_log_fp = NULL;
+    }
+    s_uart_log_enabled = false;
+}
+
+static void uart_log_worker_task(void *arg)
+{
+    uart_log_cmd_t cmd;
+    (void)arg;
+    ESP_LOGI(TAG, "UART log worker started");
+
+    while (1) {
+        uart_log_result_t result = UART_LOG_RES_NONE;
+        if (xQueueReceive(s_uart_log_cmd_queue, &cmd, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        ESP_LOGI(TAG, "UART log worker cmd=%d", (int)cmd);
+
+        if (xSemaphoreTake(s_uart_log_mutex, pdMS_TO_TICKS(500)) != pdTRUE) {
+            result = (cmd == UART_LOG_CMD_START) ? UART_LOG_RES_START_FAILED : UART_LOG_RES_STOP_FAILED;
+        } else {
+            if (cmd == UART_LOG_CMD_STOP) {
+                uart_log_stop();
+                result = UART_LOG_RES_STOPPED;
+            } else if (cmd == UART_LOG_CMD_START) {
+                esp_err_t err = uart_log_start();
+                if (err == ESP_OK) {
+                    result = UART_LOG_RES_STARTED;
+                } else if (err == ESP_ERR_TIMEOUT) {
+                    result = UART_LOG_RES_START_TIMEOUT;
+                } else {
+                    result = UART_LOG_RES_START_FAILED;
+                }
+            }
+            xSemaphoreGive(s_uart_log_mutex);
+        }
+
+        if (s_uart_log_result_queue != NULL) {
+            xQueueOverwrite(s_uart_log_result_queue, &result);
+        }
+    }
+}
+
+static void uart_log_poll_result(void)
+{
+    uart_log_result_t result;
+    if (s_uart_log_result_queue == NULL) {
+        return;
+    }
+    if (xQueueReceive(s_uart_log_result_queue, &result, 0) != pdTRUE) {
+        if (s_uart_log_busy && (ui_now_ms() - s_uart_log_op_started_ms) > 1500U) {
+            s_uart_log_busy = false;
+            s_cfg_status = "SD log op timeout";
+            ESP_LOGW(TAG, "UART log op timeout");
+            ui_update_info_labels();
+        }
+        return;
+    }
+
+    s_uart_log_busy = false;
+    if (result == UART_LOG_RES_STARTED) {
+        s_cfg_status = "SD log started";
+        ESP_LOGI(TAG, "UART log result: started");
+    } else if (result == UART_LOG_RES_STOPPED) {
+        s_cfg_status = "SD log stopped";
+        ESP_LOGI(TAG, "UART log result: stopped");
+    } else if (result == UART_LOG_RES_START_TIMEOUT) {
+        s_cfg_status = "SD card not found";
+        s_sd_retry_after_ms = ui_now_ms() + 10000U;
+        ESP_LOGW(TAG, "UART log result: no SD card (timeout)");
+    } else if (result == UART_LOG_RES_START_FAILED) {
+        s_cfg_status = "SD log start failed";
+        ESP_LOGW(TAG, "UART log result: start failed");
+    } else if (result == UART_LOG_RES_STOP_FAILED) {
+        s_cfg_status = "SD log stop failed";
+        ESP_LOGW(TAG, "UART log result: stop failed");
+    }
+    ui_update_info_labels();
 }
 
 static int uart_tx_pin(void)
@@ -382,19 +806,39 @@ static void lcd_init(void)
 
 static uint16_t touch_read_channel(uint8_t cmd)
 {
-    uint8_t tx[3] = {cmd, 0, 0};
-    uint8_t rx[3] = {0};
-    spi_transaction_t t = {0};
+    uint8_t b1 = 0;
+    uint8_t b2 = 0;
 
-    t.length = 24;
-    t.tx_buffer = tx;
-    t.rx_buffer = rx;
+    gpio_set_level(TOUCH_PIN_CS, 0);
+    ets_delay_us(1);
 
-    if (spi_device_transmit(s_touch_spi, &t) != ESP_OK) {
-        return 0;
+    for (int i = 0; i < 8; ++i) {
+        gpio_set_level(TOUCH_PIN_MOSI, (cmd & 0x80) ? 1 : 0);
+        cmd <<= 1;
+        gpio_set_level(TOUCH_PIN_CLK, 1);
+        ets_delay_us(1);
+        gpio_set_level(TOUCH_PIN_CLK, 0);
+        ets_delay_us(1);
     }
 
-    return (uint16_t)(((rx[1] << 8) | rx[2]) >> 3) & 0x0FFF;
+    for (int i = 0; i < 8; ++i) {
+        gpio_set_level(TOUCH_PIN_CLK, 1);
+        b1 = (uint8_t)((b1 << 1) | (gpio_get_level(TOUCH_PIN_MISO) ? 1 : 0));
+        ets_delay_us(1);
+        gpio_set_level(TOUCH_PIN_CLK, 0);
+        ets_delay_us(1);
+    }
+
+    for (int i = 0; i < 8; ++i) {
+        gpio_set_level(TOUCH_PIN_CLK, 1);
+        b2 = (uint8_t)((b2 << 1) | (gpio_get_level(TOUCH_PIN_MISO) ? 1 : 0));
+        ets_delay_us(1);
+        gpio_set_level(TOUCH_PIN_CLK, 0);
+        ets_delay_us(1);
+    }
+
+    gpio_set_level(TOUCH_PIN_CS, 1);
+    return (uint16_t)(((b1 << 8) | b2) >> 3) & 0x0FFF;
 }
 
 static bool touch_read_raw(int *raw_x, int *raw_y)
@@ -500,48 +944,28 @@ static bool touch_get_point(int *x, int *y, bool *pressed)
 static void touch_init(void)
 {
 #if TOUCH_ENABLED
-    esp_err_t err;
-
-    gpio_config_t irq_cfg = {
-        .pin_bit_mask = (1ULL << TOUCH_PIN_IRQ),
+    gpio_config_t in_cfg = {
+        .pin_bit_mask = (1ULL << TOUCH_PIN_IRQ) | (1ULL << TOUCH_PIN_MISO),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    ESP_ERROR_CHECK(gpio_config(&irq_cfg));
-
-    spi_bus_config_t buscfg = {
-        .mosi_io_num = TOUCH_PIN_MOSI,
-        .miso_io_num = TOUCH_PIN_MISO,
-        .sclk_io_num = TOUCH_PIN_CLK,
-        .quadwp_io_num = -1,
-        .quadhd_io_num = -1,
-        .max_transfer_sz = 8,
+    gpio_config_t out_cfg = {
+        .pin_bit_mask = (1ULL << TOUCH_PIN_MOSI) | (1ULL << TOUCH_PIN_CLK) | (1ULL << TOUCH_PIN_CS),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
     };
-
-    err = spi_bus_initialize(TOUCH_HOST, &buscfg, SPI_DMA_CH_AUTO);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Touch bus init failed: %s", esp_err_to_name(err));
+    if (gpio_config(&in_cfg) != ESP_OK || gpio_config(&out_cfg) != ESP_OK) {
         s_touch_ok = false;
-        return;
+    } else {
+        gpio_set_level(TOUCH_PIN_CS, 1);
+        gpio_set_level(TOUCH_PIN_CLK, 0);
+        gpio_set_level(TOUCH_PIN_MOSI, 0);
+        s_touch_ok = true;
     }
-
-    spi_device_interface_config_t devcfg = {
-        .clock_speed_hz = 2 * 1000 * 1000,
-        .mode = 0,
-        .spics_io_num = TOUCH_PIN_CS,
-        .queue_size = 1,
-    };
-
-    err = spi_bus_add_device(TOUCH_HOST, &devcfg, &s_touch_spi);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Touch device init failed: %s", esp_err_to_name(err));
-        s_touch_ok = false;
-        return;
-    }
-
-    s_touch_ok = true;
 #else
     s_touch_ok = false;
 #endif
@@ -676,7 +1100,7 @@ static void ui_prepare_screen(lv_obj_t *screen)
 static void ui_apply_display_theme(void)
 {
     lv_obj_t *screens[] = {
-        s_screen_main, s_screen_uart, s_screen_settings, s_screen_global_settings, s_screen_display_settings
+        s_screen_main, s_screen_uart, s_screen_settings, s_screen_global_settings, s_screen_display_settings, s_screen_wifi_settings
     };
     lv_color_t bg = ui_bg_color_by_idx(s_disp_cfg.bg_color_idx);
     lv_color_t fg = ui_text_color_by_idx(s_disp_cfg.text_color_idx);
@@ -747,6 +1171,15 @@ static void ui_update_info_labels(void)
         );
     }
 
+    if (s_settings_log_label != NULL) {
+        lv_label_set_text_fmt(
+            s_settings_log_label,
+            "SD:%s LOG:%s",
+            s_sd_mounted ? "ON" : "OFF",
+            s_uart_log_enabled ? "ON" : "OFF"
+        );
+    }
+
     if (s_disp_rot_label != NULL) {
         lv_label_set_text_fmt(
             s_disp_rot_label,
@@ -772,6 +1205,21 @@ static void ui_update_info_labels(void)
         lv_obj_set_style_text_color(
             s_disp_status_label,
             s_disp_dirty ? lv_palette_main(LV_PALETTE_YELLOW) : lv_palette_main(LV_PALETTE_GREEN),
+            0
+        );
+    }
+
+    if (s_wifi_mode_label != NULL) {
+        lv_label_set_text_fmt(s_wifi_mode_label, "Mode: %s", wifi_mode_name(s_wifi_cfg.mode));
+    }
+    if (s_wifi_sta_ssid_label != NULL) {
+        lv_label_set_text_fmt(s_wifi_sta_ssid_label, "STA SSID: %s", s_wifi_cfg.sta_ssid[0] ? s_wifi_cfg.sta_ssid : "(empty)");
+    }
+    if (s_wifi_status_label != NULL) {
+        lv_label_set_text_fmt(s_wifi_status_label, "Cfg:%s | Run:%s", s_wifi_cfg_status, s_wifi_runtime_status);
+        lv_obj_set_style_text_color(
+            s_wifi_status_label,
+            s_wifi_dirty ? lv_palette_main(LV_PALETTE_YELLOW) : lv_palette_main(LV_PALETTE_GREEN),
             0
         );
     }
@@ -818,6 +1266,14 @@ static void ui_show_display_settings(void)
     UI_SCREEN_LOAD(s_screen_display_settings);
 }
 
+static void ui_show_wifi_settings(void)
+{
+    TB_DBGI("UI -> WiFi Settings");
+    ui_touch_lockout();
+    ui_update_info_labels();
+    UI_SCREEN_LOAD(s_screen_wifi_settings);
+}
+
 static void ui_evt_open_uart(lv_event_t *e)
 {
     (void)e;
@@ -846,6 +1302,28 @@ static void ui_evt_open_display_settings(lv_event_t *e)
 {
     (void)e;
     ui_show_display_settings();
+}
+
+static void ui_evt_open_wifi_settings(lv_event_t *e)
+{
+    (void)e;
+    ui_show_wifi_settings();
+}
+
+static void ui_evt_uart_scroll_up(lv_event_t *e)
+{
+    (void)e;
+    if (s_uart_textarea != NULL) {
+        lv_obj_scroll_by(s_uart_textarea, 0, -(s_lcd_h / 3), LV_ANIM_OFF);
+    }
+}
+
+static void ui_evt_uart_scroll_down(lv_event_t *e)
+{
+    (void)e;
+    if (s_uart_textarea != NULL) {
+        lv_obj_scroll_by(s_uart_textarea, 0, (s_lcd_h / 3), LV_ANIM_OFF);
+    }
 }
 
 static void ui_evt_baud_minus(lv_event_t *e)
@@ -907,6 +1385,37 @@ static void ui_evt_uart_font_next(lv_event_t *e)
     s_cfg_dirty = true;
     s_cfg_status = "Unsaved changes";
     ui_apply_display_theme();
+    ui_update_info_labels();
+}
+
+static void ui_evt_log_toggle(lv_event_t *e)
+{
+    uart_log_cmd_t cmd;
+    (void)e;
+    if (!s_sd_mounted && ui_now_ms() < s_sd_retry_after_ms) {
+        s_cfg_status = "SD card not found";
+        ui_update_info_labels();
+        return;
+    }
+    if (s_uart_log_busy) {
+        s_cfg_status = "SD log busy...";
+        ui_update_info_labels();
+        return;
+    }
+    if (s_uart_log_cmd_queue == NULL) {
+        s_cfg_status = "Log worker init failed";
+        ui_update_info_labels();
+        return;
+    }
+
+    cmd = s_uart_log_enabled ? UART_LOG_CMD_STOP : UART_LOG_CMD_START;
+    if (xQueueSend(s_uart_log_cmd_queue, &cmd, 0) != pdTRUE) {
+        s_cfg_status = "SD log queue busy";
+    } else {
+        s_uart_log_busy = true;
+        s_uart_log_op_started_ms = ui_now_ms();
+        s_cfg_status = s_uart_log_enabled ? "Stopping SD log..." : "Starting SD log...";
+    }
     ui_update_info_labels();
 }
 
@@ -1023,6 +1532,51 @@ static void ui_evt_disp_save(lv_event_t *e)
     ui_update_info_labels();
 }
 
+static void ui_evt_wifi_mode_prev(lv_event_t *e)
+{
+    (void)e;
+    s_wifi_cfg.mode = (uint8_t)((s_wifi_cfg.mode + 2) % 3);
+    s_wifi_dirty = true;
+    s_wifi_cfg_status = "Unsaved";
+    ui_update_info_labels();
+}
+
+static void ui_evt_wifi_mode_next(lv_event_t *e)
+{
+    (void)e;
+    s_wifi_cfg.mode = (uint8_t)((s_wifi_cfg.mode + 1) % 3);
+    s_wifi_dirty = true;
+    s_wifi_cfg_status = "Unsaved";
+    ui_update_info_labels();
+}
+
+static void ui_evt_wifi_save(lv_event_t *e)
+{
+    esp_err_t err;
+    (void)e;
+    err = toolbox_cfg_save_wifi(&s_wifi_cfg);
+    if (err == ESP_OK) {
+        s_wifi_dirty = false;
+        s_wifi_cfg_status = "Saved";
+    } else {
+        s_wifi_cfg_status = "Save failed";
+    }
+    ui_update_info_labels();
+}
+
+static void ui_evt_wifi_apply(lv_event_t *e)
+{
+    esp_err_t err;
+    (void)e;
+    err = wifi_apply_mode();
+    if (err == ESP_OK) {
+        s_wifi_cfg_status = "Applied";
+    } else {
+        s_wifi_cfg_status = "Apply failed";
+    }
+    ui_update_info_labels();
+}
+
 static void ui_create_top_bar(lv_obj_t *screen, const char *title, bool home, lv_event_cb_t back_cb, bool settings)
 {
     lv_obj_t *bar = lv_obj_create(screen);
@@ -1101,6 +1655,8 @@ static void ui_create_uart_screen(void)
     s_screen_uart = lv_obj_create(NULL);
     ui_prepare_screen(s_screen_uart);
     ui_create_top_bar(s_screen_uart, "UART MONITOR", true, NULL, true);
+    ui_btn(s_screen_uart, LV_SYMBOL_UP, ui_evt_uart_scroll_up, s_lcd_w - 94, 2, 28, UI_TOP_BAR_H - 4);
+    ui_btn(s_screen_uart, LV_SYMBOL_DOWN, ui_evt_uart_scroll_down, s_lcd_w - 62, 2, 28, UI_TOP_BAR_H - 4);
 
     s_uart_info_label = lv_label_create(s_screen_uart);
     lv_obj_set_pos(s_uart_info_label, UI_PAD, UI_TOP_BAR_H + 2);
@@ -1109,8 +1665,10 @@ static void ui_create_uart_screen(void)
     lv_obj_set_pos(s_uart_textarea, UI_PAD, UI_TOP_BAR_H + 20);
     lv_obj_set_size(s_uart_textarea, s_lcd_w - UI_PAD * 2, s_lcd_h - UI_TOP_BAR_H - 24 - UI_PAD);
     lv_textarea_set_one_line(s_uart_textarea, false);
+    lv_textarea_set_text_selection(s_uart_textarea, false);
+    lv_obj_add_flag(s_uart_textarea, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollbar_mode(s_uart_textarea, LV_SCROLLBAR_MODE_ACTIVE);
     lv_textarea_set_placeholder_text(s_uart_textarea, "Waiting UART data...");
-    lv_obj_clear_flag(s_uart_textarea, LV_OBJ_FLAG_CLICKABLE);
     lv_textarea_set_text(s_uart_textarea, "UART monitor ready\n");
     s_uart_chars = 19;
 }
@@ -1151,6 +1709,11 @@ static void ui_create_settings_screen(void)
     s_settings_status_label = lv_label_create(s_screen_settings);
     lv_obj_set_pos(s_settings_status_label, 96, y + 6);
 
+    y += 28;
+    ui_btn(s_screen_settings, "LOG START/STOP", ui_evt_log_toggle, UI_PAD, y, 140, 22);
+    s_settings_log_label = lv_label_create(s_screen_settings);
+    lv_obj_set_pos(s_settings_log_label, 152, y + 6);
+
     y += 30;
     lv_obj_t *hint = lv_label_create(s_screen_settings);
     lv_label_set_text(hint, "BACK to monitor, HOME to menu");
@@ -1163,14 +1726,17 @@ static void ui_create_global_settings_screen(void)
     lv_obj_t *icon;
     lv_obj_t *lbl;
     const int tile = 92;
+    const int gap = 14;
+    int start_x;
 
     s_screen_global_settings = lv_obj_create(NULL);
     ui_prepare_screen(s_screen_global_settings);
     ui_create_top_bar(s_screen_global_settings, "GLOBAL SETTINGS", true, ui_evt_open_main, false);
 
+    start_x = (s_lcd_w - (tile * 2 + gap)) / 2;
     btn = lv_btn_create(s_screen_global_settings);
     lv_obj_set_size(btn, tile, tile);
-    lv_obj_set_pos(btn, (s_lcd_w - tile) / 2, UI_TOP_BAR_H + 18);
+    lv_obj_set_pos(btn, start_x, UI_TOP_BAR_H + 18);
     lv_obj_set_style_radius(btn, 16, 0);
     lv_obj_set_style_pad_all(btn, 0, 0);
     lv_obj_add_event_cb(btn, ui_evt_open_display_settings, LV_EVENT_CLICKED, NULL);
@@ -1181,8 +1747,21 @@ static void ui_create_global_settings_screen(void)
     lv_label_set_text(lbl, "Display");
     lv_obj_align(lbl, LV_ALIGN_BOTTOM_MID, 0, -10);
 
+    btn = lv_btn_create(s_screen_global_settings);
+    lv_obj_set_size(btn, tile, tile);
+    lv_obj_set_pos(btn, start_x + tile + gap, UI_TOP_BAR_H + 18);
+    lv_obj_set_style_radius(btn, 16, 0);
+    lv_obj_set_style_pad_all(btn, 0, 0);
+    lv_obj_add_event_cb(btn, ui_evt_open_wifi_settings, LV_EVENT_CLICKED, NULL);
+    icon = lv_label_create(btn);
+    lv_label_set_text(icon, LV_SYMBOL_WIFI);
+    lv_obj_align(icon, LV_ALIGN_TOP_MID, 0, 10);
+    lbl = lv_label_create(btn);
+    lv_label_set_text(lbl, "WiFi");
+    lv_obj_align(lbl, LV_ALIGN_BOTTOM_MID, 0, -10);
+
     lbl = lv_label_create(s_screen_global_settings);
-    lv_label_set_text(lbl, "System-wide visual settings");
+    lv_label_set_text(lbl, "System settings: Display and WiFi");
     lv_obj_align(lbl, LV_ALIGN_TOP_MID, 0, UI_TOP_BAR_H + 118);
 }
 
@@ -1236,6 +1815,36 @@ static void ui_create_display_settings_screen(void)
     lv_obj_set_pos(hint, UI_PAD, y);
 }
 
+static void ui_create_wifi_settings_screen(void)
+{
+    int y = UI_TOP_BAR_H + 10;
+    s_screen_wifi_settings = lv_obj_create(NULL);
+    ui_prepare_screen(s_screen_wifi_settings);
+    ui_create_top_bar(s_screen_wifi_settings, "WIFI SETTINGS", true, ui_evt_open_global_settings, false);
+
+    s_wifi_mode_label = lv_label_create(s_screen_wifi_settings);
+    lv_obj_set_pos(s_wifi_mode_label, UI_PAD, y);
+    ui_btn(s_screen_wifi_settings, "-", ui_evt_wifi_mode_prev, s_lcd_w - 88, y - 4, 36, 20);
+    ui_btn(s_screen_wifi_settings, "+", ui_evt_wifi_mode_next, s_lcd_w - 46, y - 4, 36, 20);
+
+    y += 24;
+    s_wifi_sta_ssid_label = lv_label_create(s_screen_wifi_settings);
+    lv_obj_set_pos(s_wifi_sta_ssid_label, UI_PAD, y);
+
+    y += 26;
+    ui_btn(s_screen_wifi_settings, "APPLY", ui_evt_wifi_apply, UI_PAD, y, 80, 22);
+    ui_btn(s_screen_wifi_settings, "SAVE", ui_evt_wifi_save, UI_PAD + 90, y, 80, 22);
+
+    y += 28;
+    s_wifi_status_label = lv_label_create(s_screen_wifi_settings);
+    lv_obj_set_pos(s_wifi_status_label, UI_PAD, y);
+
+    y += 28;
+    lv_obj_t *hint = lv_label_create(s_screen_wifi_settings);
+    lv_label_set_text(hint, "AP uses ESP32-TOOLBOX / 12345678");
+    lv_obj_set_pos(hint, UI_PAD, y);
+}
+
 static void ui_init(void)
 {
     ui_create_main_screen();
@@ -1243,6 +1852,7 @@ static void ui_init(void)
     ui_create_settings_screen();
     ui_create_global_settings_screen();
     ui_create_display_settings_screen();
+    ui_create_wifi_settings_screen();
     ui_apply_display_theme();
     ui_update_info_labels();
     ui_show_main();
@@ -1251,6 +1861,8 @@ static void ui_init(void)
 static void uart_rx_to_ui(char c, void *ctx)
 {
     char s[2] = {0};
+    char out_c;
+    bool keep_bottom = true;
     (void)ctx;
 
     if (s_uart_textarea == NULL) {
@@ -1267,17 +1879,36 @@ static void uart_rx_to_ui(char c, void *ctx)
         c = ' ';
     }
 
+    out_c = c;
+    keep_bottom = lv_obj_get_scroll_bottom(s_uart_textarea) < 24;
+
     s[0] = c;
     lv_textarea_add_text(s_uart_textarea, s);
 
-    s_uart_chars++;
-    if (s_uart_chars > UART_TEXT_MAX_CHARS) {
-        lv_textarea_set_text(s_uart_textarea, "[trim]\n");
-        s_uart_chars = 7;
+    if (!s_uart_log_busy && s_uart_log_mutex != NULL && xSemaphoreTake(s_uart_log_mutex, 0) == pdTRUE) {
+        if (s_uart_log_enabled && s_uart_log_fp != NULL) {
+            fputc((int)out_c, s_uart_log_fp);
+            s_uart_log_flush_counter++;
+            if (out_c == '\n' || s_uart_log_flush_counter >= 128) {
+                fflush(s_uart_log_fp);
+                s_uart_log_flush_counter = 0;
+            }
+        }
+        xSemaphoreGive(s_uart_log_mutex);
     }
 
-    lv_textarea_set_cursor_pos(s_uart_textarea, LV_TEXTAREA_CURSOR_LAST);
-    lv_obj_scroll_to_y(s_uart_textarea, LV_COORD_MAX, LV_ANIM_OFF);
+    s_uart_chars++;
+    if (s_uart_chars > UART_TEXT_MAX_CHARS) {
+        static const char *trim_msg = "[trim]\n";
+        lv_textarea_set_text(s_uart_textarea, trim_msg);
+        s_uart_chars = (uint32_t)strlen(trim_msg);
+        keep_bottom = true;
+    }
+
+    if (keep_bottom) {
+        lv_textarea_set_cursor_pos(s_uart_textarea, LV_TEXTAREA_CURSOR_LAST);
+        lv_obj_scroll_to_y(s_uart_textarea, LV_COORD_MAX, LV_ANIM_OFF);
+    }
 }
 
 void app_main(void)
@@ -1289,13 +1920,17 @@ void app_main(void)
     /* Keep UART monitor wiring deterministic in RX-only mode. */
     s_cfg.swap_rx_tx = false;
     toolbox_cfg_load_display(&s_disp_cfg, DEFAULT_ROTATION_IDX, 0, 0, DISP_DEFAULT_FONT_IDX);
+    toolbox_cfg_load_wifi(&s_wifi_cfg);
     s_cfg.uart_font_idx %= FONT_SIZE_COUNT;
     s_disp_cfg.ui_font_idx %= FONT_SIZE_COUNT;
+    s_wifi_cfg.mode %= 3;
     s_active_rotation_idx = s_disp_cfg.rotation_idx;
     s_cfg_dirty = false;
     s_cfg_status = "Loaded from NVS";
     s_disp_dirty = false;
     s_disp_status = "Loaded from NVS";
+    s_wifi_dirty = false;
+    s_wifi_cfg_status = "Loaded from NVS";
     TB_DBGI("Loaded config: baud=%d swap=%d rot=%d bg=%u txt=%u uf=%u df=%u",
             s_cfg.baud,
             s_cfg.swap_rx_tx ? 1 : 0,
@@ -1307,12 +1942,32 @@ void app_main(void)
 
     lcd_init();
     touch_init();
+    {
+        gpio_config_t sd_cd_cfg = {
+            .pin_bit_mask = (1ULL << SD_PIN_CD),
+            .mode = GPIO_MODE_INPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,   /* GPIO34 has no internal pull-up */
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        ESP_ERROR_CHECK(gpio_config(&sd_cd_cfg));
+    }
     lvgl_port_init();
 
     uart_init_err = toolbox_uart_init(UART_PORT, &s_cfg, UART_PIN_RX, UART_PIN_TX);
 
     ui_init();
     ui_touch_lockout();
+
+    s_uart_log_mutex = xSemaphoreCreateMutex();
+    s_uart_log_cmd_queue = xQueueCreate(2, sizeof(uart_log_cmd_t));
+    s_uart_log_result_queue = xQueueCreate(1, sizeof(uart_log_result_t));
+    if (s_uart_log_mutex == NULL || s_uart_log_cmd_queue == NULL || s_uart_log_result_queue == NULL ||
+        xTaskCreatePinnedToCore(uart_log_worker_task, "uart_log_worker", 8192, NULL, 2, NULL, 1) != pdPASS) {
+        s_cfg_status = "Log worker init failed";
+        ESP_LOGE(TAG, "Failed to init log worker");
+        ui_update_info_labels();
+    }
 
     if (uart_init_err != ESP_OK) {
         s_cfg_status = "UART init failed";
@@ -1324,6 +1979,11 @@ void app_main(void)
     if (!s_touch_ok) {
         ui_show_uart();
         s_cfg_status = "Touch not detected";
+        ui_update_info_labels();
+    }
+
+    if (wifi_apply_mode() != ESP_OK) {
+        s_wifi_cfg_status = "Auto apply failed";
         ui_update_info_labels();
     }
 
@@ -1339,6 +1999,7 @@ void app_main(void)
 
     while (1) {
         toolbox_uart_poll(UART_PORT, uart_rx_to_ui, NULL);
+        uart_log_poll_result();
 
         lv_tick_inc(20);
         lv_timer_handler();

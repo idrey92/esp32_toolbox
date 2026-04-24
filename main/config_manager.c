@@ -13,6 +13,9 @@
 #define NVS_KEY_BG              "disp_bg"
 #define NVS_KEY_TEXT            "disp_txt"
 #define NVS_KEY_UI_FONT         "disp_font"
+#define NVS_KEY_WIFI_MODE       "wifi_mode"
+#define NVS_KEY_WIFI_SSID       "wifi_ssid"
+#define NVS_KEY_WIFI_PASS       "wifi_pass"
 
 static const int s_baud_options[] = {
     1200, 2400, 4800, 9600, 19200, 38400, 57600,
@@ -193,6 +196,58 @@ esp_err_t toolbox_cfg_save_display(const toolbox_display_cfg_t *cfg)
     }
     if (err == ESP_OK) {
         err = nvs_set_u8(h, NVS_KEY_UI_FONT, cfg->ui_font_idx);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+
+    nvs_close(h);
+    return err;
+}
+
+void toolbox_cfg_load_wifi(toolbox_wifi_cfg_t *cfg)
+{
+    nvs_handle_t h = 0;
+    uint8_t mode = 0;
+    size_t ssid_len = sizeof(cfg->sta_ssid);
+    size_t pass_len = sizeof(cfg->sta_pass);
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return;
+    }
+
+    err = nvs_get_u8(h, NVS_KEY_WIFI_MODE, &mode);
+    if (err == ESP_OK && mode <= 2) {
+        cfg->mode = mode;
+    }
+
+    err = nvs_get_str(h, NVS_KEY_WIFI_SSID, cfg->sta_ssid, &ssid_len);
+    if (err != ESP_OK) {
+        cfg->sta_ssid[0] = '\0';
+    }
+
+    err = nvs_get_str(h, NVS_KEY_WIFI_PASS, cfg->sta_pass, &pass_len);
+    if (err != ESP_OK) {
+        cfg->sta_pass[0] = '\0';
+    }
+
+    nvs_close(h);
+}
+
+esp_err_t toolbox_cfg_save_wifi(const toolbox_wifi_cfg_t *cfg)
+{
+    nvs_handle_t h = 0;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    err = nvs_set_u8(h, NVS_KEY_WIFI_MODE, cfg->mode);
+    if (err == ESP_OK) {
+        err = nvs_set_str(h, NVS_KEY_WIFI_SSID, cfg->sta_ssid);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_str(h, NVS_KEY_WIFI_PASS, cfg->sta_pass);
     }
     if (err == ESP_OK) {
         err = nvs_commit(h);
