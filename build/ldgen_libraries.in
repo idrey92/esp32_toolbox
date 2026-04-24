@@ -160,3 +160,4 @@ $<TARGET_FILE:__idf_json>
 $<TARGET_FILE:idf::lvgl__lvgl>
 $<TARGET_FILE:idf::main>
 $<TARGET_FILE:__idf_lvgl__lvgl>
+$<TARGET_FILE:__idf_fatfs>

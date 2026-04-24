@@ -1,5 +1,6 @@
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -10,6 +11,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_http_server.h"
 #include "esp_vfs_fat.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -92,6 +94,8 @@
 #define TB_WIFI_MODE_STA        2
 #define WIFI_AP_SSID            "ESP32-TOOLBOX"
 #define WIFI_AP_PASS            "12345678"
+#define WEB_UART_RING_SIZE      8192
+#define WEB_UART_CHUNK_MAX      512
 
 static const char *TAG = "toolbox_lvgl";
 
@@ -165,6 +169,9 @@ static const char *s_disp_status = "Loaded";
 static bool s_wifi_dirty;
 static const char *s_wifi_cfg_status = "Loaded";
 static const char *s_wifi_runtime_status = "OFF";
+static httpd_handle_t s_web_server;
+static char s_web_uart_ring[WEB_UART_RING_SIZE];
+static uint32_t s_web_uart_total;
 
 static lv_color_t s_lvgl_draw_buf[LCD_SIZE_LONG * LVGL_DRAW_BUF_LINES];
 
@@ -282,6 +289,8 @@ static int uart_rx_pin(void);
 static void ui_update_info_labels(void);
 static bool sdcard_is_present(void);
 static esp_err_t wifi_apply_mode(void);
+static void web_uart_push_char(char c);
+static esp_err_t web_server_start(void);
 
 static const char *wifi_mode_name(uint8_t mode)
 {
@@ -412,6 +421,234 @@ static esp_err_t wifi_apply_mode(void)
         return err;
     }
     s_wifi_runtime_status = "STA connecting";
+    return ESP_OK;
+}
+
+static void web_uart_push_char(char c)
+{
+    s_web_uart_ring[s_web_uart_total % WEB_UART_RING_SIZE] = c;
+    s_web_uart_total++;
+}
+
+static void web_json_escape(const char *src, char *dst, size_t dst_len)
+{
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0' && j + 2 < dst_len; ++i) {
+        char c = src[i];
+        if (c == '"' || c == '\\') {
+            if (j + 3 >= dst_len) {
+                break;
+            }
+            dst[j++] = '\\';
+            dst[j++] = c;
+        } else if ((unsigned char)c < 32) {
+            dst[j++] = ' ';
+        } else {
+            dst[j++] = c;
+        }
+    }
+    dst[j] = '\0';
+}
+
+static esp_err_t web_index_get(httpd_req_t *req)
+{
+    static const char page[] =
+        "<!doctype html><html><head><meta charset='utf-8'/>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'/>"
+        "<title>ESP32 Toolbox</title><style>"
+        "body{margin:0;font-family:system-ui;background:#0b1220;color:#e8eefc}"
+        ".top{padding:12px 16px;background:#12213d;font-weight:700}"
+        ".grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:12px}"
+        ".tile{background:#182b4f;border-radius:14px;padding:14px;cursor:pointer;text-align:center}"
+        ".tile:hover{background:#224071}.panel{display:none;padding:12px}"
+        "textarea,input,select,button{width:100%;box-sizing:border-box;margin:6px 0;padding:10px;border-radius:8px;border:0}"
+        "textarea{height:260px;background:#0d162b;color:#bde8bd;font-family:monospace}"
+        "button{background:#2f6fed;color:#fff;font-weight:600}.hint{opacity:.8;font-size:13px}"
+        ".row{display:grid;grid-template-columns:1fr 1fr;gap:8px}"
+        "</style></head><body><div class='top'>ESP32 Toolbox Web</div>"
+        "<div class='grid'><div class='tile' onclick='openPanel(\"uart\")'>UART Monitor</div>"
+        "<div class='tile' onclick='openPanel(\"wifi\")'>WiFi Settings</div></div>"
+        "<div id='uart' class='panel'><button onclick='openPanel(\"menu\")'>Back</button>"
+        "<textarea id='log' readonly>UART monitor ready\\n</textarea><div class='hint'>Auto-poll every 250ms</div></div>"
+        "<div id='wifi' class='panel'><button onclick='openPanel(\"menu\")'>Back</button>"
+        "<label>Mode</label><select id='mode'><option value='0'>OFF</option><option value='1'>AP</option><option value='2'>STA</option></select>"
+        "<label>STA SSID</label><input id='ssid' placeholder='WiFi name'/>"
+        "<label>STA Password</label><input id='pass' type='password' placeholder='WiFi password'/>"
+        "<div class='row'><button onclick='saveWifi()'>Save</button><button onclick='applyWifi()'>Apply</button></div>"
+        "<div id='wstat' class='hint'></div></div>"
+        "<script>"
+        "let seq=0;let p='menu';"
+        "function openPanel(n){p=n;document.getElementById('uart').style.display=n==='uart'?'block':'none';"
+        "document.getElementById('wifi').style.display=n==='wifi'?'block':'none';"
+        "document.querySelector('.grid').style.display=n==='menu'?'grid':'none';if(n==='wifi')loadWifi();}"
+        "async function poll(){if(p==='uart'){try{let r=await fetch('/api/uart?from='+seq);let j=await r.json();"
+        "seq=j.next||seq;if(j.data){let t=document.getElementById('log');t.value+=j.data;if(t.value.length>12000)t.value=t.value.slice(-8000);t.scrollTop=t.scrollHeight;}}catch(e){}}"
+        "setTimeout(poll,250);} poll();"
+        "async function loadWifi(){let r=await fetch('/api/wifi');let j=await r.json();"
+        "document.getElementById('mode').value=''+j.mode;document.getElementById('ssid').value=j.ssid||'';"
+        "document.getElementById('pass').value=j.pass||'';document.getElementById('wstat').textContent='Cfg: '+j.cfg_status+' | Run: '+j.run_status;}"
+        "async function saveWifi(){const b='mode='+encodeURIComponent(document.getElementById('mode').value)+'&ssid='+encodeURIComponent(document.getElementById('ssid').value)+'&pass='+encodeURIComponent(document.getElementById('pass').value);"
+        "await fetch('/api/wifi',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b});loadWifi();}"
+        "async function applyWifi(){await fetch('/api/wifi/apply',{method:'POST'});loadWifi();}"
+        "</script></body></html>";
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, page, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t web_uart_get(httpd_req_t *req)
+{
+    char query[64];
+    char from_s[16];
+    uint32_t from = 0;
+    uint32_t total = s_web_uart_total;
+    char data[WEB_UART_CHUNK_MAX + 1];
+    char resp[WEB_UART_CHUNK_MAX + 96];
+    size_t out = 0;
+
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "from", from_s, sizeof(from_s)) == ESP_OK) {
+        from = (uint32_t)strtoul(from_s, NULL, 10);
+    }
+
+    if (from + WEB_UART_RING_SIZE < total) {
+        from = total - WEB_UART_RING_SIZE;
+    }
+    uint32_t available = total - from;
+    if (available > WEB_UART_CHUNK_MAX) {
+        available = WEB_UART_CHUNK_MAX;
+    }
+
+    for (uint32_t i = 0; i < available && out + 2 < sizeof(data); ++i) {
+        char c = s_web_uart_ring[(from + i) % WEB_UART_RING_SIZE];
+        if (c == '"' || c == '\\') {
+            data[out++] = '\\';
+            data[out++] = c;
+        } else if (c == '\n') {
+            data[out++] = '\\';
+            data[out++] = 'n';
+        } else if (c == '\r') {
+        } else if ((unsigned char)c < 32) {
+            data[out++] = ' ';
+        } else {
+            data[out++] = c;
+        }
+    }
+    data[out] = '\0';
+
+    snprintf(resp, sizeof(resp), "{\"next\":%lu,\"data\":\"%s\"}",
+             (unsigned long)(from + available), data);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t web_wifi_get(httpd_req_t *req)
+{
+    char ssid[96];
+    char pass[160];
+    char resp[512];
+    web_json_escape(s_wifi_cfg.sta_ssid, ssid, sizeof(ssid));
+    web_json_escape(s_wifi_cfg.sta_pass, pass, sizeof(pass));
+    snprintf(resp, sizeof(resp),
+             "{\"mode\":%u,\"ssid\":\"%s\",\"pass\":\"%s\",\"cfg_status\":\"%s\",\"run_status\":\"%s\"}",
+             (unsigned)s_wifi_cfg.mode, ssid, pass, s_wifi_cfg_status, s_wifi_runtime_status);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+}
+
+static void web_url_decode(char *s)
+{
+    char *src = s;
+    char *dst = s;
+    while (*src) {
+        if (src[0] == '%' && src[1] && src[2]) {
+            int hi = src[1];
+            int lo = src[2];
+            hi = (hi >= 'A') ? ((hi & ~0x20) - 'A' + 10) : (hi - '0');
+            lo = (lo >= 'A') ? ((lo & ~0x20) - 'A' + 10) : (lo - '0');
+            *dst++ = (char)((hi << 4) | lo);
+            src += 3;
+        } else if (*src == '+') {
+            *dst++ = ' ';
+            src++;
+        } else {
+            *dst++ = *src++;
+        }
+    }
+    *dst = '\0';
+}
+
+static esp_err_t web_wifi_post(httpd_req_t *req)
+{
+    char body[256] = {0};
+    char mode_s[8] = {0};
+    char ssid[96] = {0};
+    char pass[128] = {0};
+    int ret = httpd_req_recv(req, body, sizeof(body) - 1);
+    if (ret <= 0) {
+        return httpd_resp_send_500(req);
+    }
+    body[ret] = '\0';
+
+    if (httpd_query_key_value(body, "mode", mode_s, sizeof(mode_s)) == ESP_OK) {
+        uint32_t mode = (uint32_t)strtoul(mode_s, NULL, 10);
+        if (mode <= 2) {
+            s_wifi_cfg.mode = (uint8_t)mode;
+        }
+    }
+    if (httpd_query_key_value(body, "ssid", ssid, sizeof(ssid)) == ESP_OK) {
+        web_url_decode(ssid);
+        strncpy(s_wifi_cfg.sta_ssid, ssid, sizeof(s_wifi_cfg.sta_ssid) - 1);
+        s_wifi_cfg.sta_ssid[sizeof(s_wifi_cfg.sta_ssid) - 1] = '\0';
+    }
+    if (httpd_query_key_value(body, "pass", pass, sizeof(pass)) == ESP_OK) {
+        web_url_decode(pass);
+        strncpy(s_wifi_cfg.sta_pass, pass, sizeof(s_wifi_cfg.sta_pass) - 1);
+        s_wifi_cfg.sta_pass[sizeof(s_wifi_cfg.sta_pass) - 1] = '\0';
+    }
+
+    if (toolbox_cfg_save_wifi(&s_wifi_cfg) == ESP_OK) {
+        s_wifi_dirty = false;
+        s_wifi_cfg_status = "Saved";
+    } else {
+        s_wifi_cfg_status = "Save failed";
+    }
+    ui_update_info_labels();
+    return httpd_resp_sendstr(req, "ok");
+}
+
+static esp_err_t web_wifi_apply_post(httpd_req_t *req)
+{
+    esp_err_t err = wifi_apply_mode();
+    s_wifi_cfg_status = (err == ESP_OK) ? "Applied" : "Apply failed";
+    ui_update_info_labels();
+    return httpd_resp_sendstr(req, (err == ESP_OK) ? "ok" : "fail");
+}
+
+static esp_err_t web_server_start(void)
+{
+    if (s_web_server != NULL) {
+        return ESP_OK;
+    }
+
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.stack_size = 6144;
+    cfg.max_uri_handlers = 12;
+
+    if (httpd_start(&s_web_server, &cfg) != ESP_OK) {
+        return ESP_FAIL;
+    }
+
+    httpd_uri_t uri_index = {.uri = "/", .method = HTTP_GET, .handler = web_index_get};
+    httpd_uri_t uri_uart = {.uri = "/api/uart", .method = HTTP_GET, .handler = web_uart_get};
+    httpd_uri_t uri_wifi_get = {.uri = "/api/wifi", .method = HTTP_GET, .handler = web_wifi_get};
+    httpd_uri_t uri_wifi_post = {.uri = "/api/wifi", .method = HTTP_POST, .handler = web_wifi_post};
+    httpd_uri_t uri_wifi_apply = {.uri = "/api/wifi/apply", .method = HTTP_POST, .handler = web_wifi_apply_post};
+    httpd_register_uri_handler(s_web_server, &uri_index);
+    httpd_register_uri_handler(s_web_server, &uri_uart);
+    httpd_register_uri_handler(s_web_server, &uri_wifi_get);
+    httpd_register_uri_handler(s_web_server, &uri_wifi_post);
+    httpd_register_uri_handler(s_web_server, &uri_wifi_apply);
+    ESP_LOGI(TAG, "Web UI started");
     return ESP_OK;
 }
 
@@ -1880,6 +2117,7 @@ static void uart_rx_to_ui(char c, void *ctx)
     }
 
     out_c = c;
+    web_uart_push_char(out_c);
     keep_bottom = lv_obj_get_scroll_bottom(s_uart_textarea) < 24;
 
     s[0] = c;
@@ -1985,6 +2223,9 @@ void app_main(void)
     if (wifi_apply_mode() != ESP_OK) {
         s_wifi_cfg_status = "Auto apply failed";
         ui_update_info_labels();
+    }
+    if (web_server_start() != ESP_OK) {
+        ESP_LOGW(TAG, "Web UI start failed");
     }
 
     ESP_LOGI(TAG, "Ready LCD=%dx%d rot=%d bgr=%d touch=%s baud=%d rx=%d tx=%d",
